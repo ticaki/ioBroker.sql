@@ -546,6 +546,132 @@ sendTo('sql.0', 'getEnabledDPs', {}, function (result) {
 });
 ```
 
+## Performance-Optimierung bei hoher Logging-Frequenz (PostgreSQL / TimescaleDB)
+
+Wenn der Adapter viele Änderungen pro Sekunde loggen muss, steigt der Ressourcenverbrauch
+spürbar. Der Engpass ist dabei **I/O-gebunden** (Roundtrips zur Datenbank), nicht
+CPU-gebunden in Node.js – ein neueres Node.js bringt hier daher praktisch keinen Gewinn.
+Den größten Effekt erzielt man über die **Schreibstrategie** und – speziell für PostgreSQL –
+über **TimescaleDB**.
+
+### Warum der Standard teuer ist
+
+* `maxLength` ist standardmäßig `0`. In diesem Fall wird der RAM-Puffer nach **jedem
+  einzelnen Wert** sofort geleert, d. h. jede Änderung erzeugt ein eigenes `INSERT` und einen
+  eigenen Verbindungs-Roundtrip aus dem Pool. Bei z. B. 10 Datenpunkten, die sich pro Sekunde
+  ändern, sind das 10 separate Queries/s.
+* Der Flush erfolgt **pro Datenpunkt getrennt** – mehrere gleichzeitig schreibende Datenpunkte
+  teilen sich keinen Insert.
+* Inserts werden als SQL-Text mit eingesetzten Werten gebaut (keine Prepared Statements).
+  PostgreSQL muss jedes Statement neu parsen und planen.
+* Die adapterseitige Retention läuft als `DELETE FROM ... WHERE ts < x` pro Datenpunkt. Auf
+  großen Tabellen ist das teuer (Index-Pflege + Tabellen-Bloat).
+
+### 1. Schreiblast reduzieren (nur Adapter-Einstellungen)
+
+Größter Effekt zuerst, ganz ohne TimescaleDB:
+
+* **`maxLength` > 0 setzen** (Instanz oder pro Datenpunkt), z. B. `50`–`100`. Der Adapter
+  sammelt dann mehrere Werte pro Datenpunkt und schreibt sie als ein Multi-Row-`INSERT`.
+  *Trade-off:* Der periodische Flush läuft nur **alle 10 Minuten**, und der Puffer liegt
+  **ausschließlich im RAM** (kein Disk-WAL). Bei einem Crash/Neustart gehen gepufferte und
+  gerade in Übertragung befindliche Werte verloren – `maxLength` also an das akzeptable
+  Verlustfenster anpassen.
+* **An der Quelle drosseln** (pro Datenpunkt): `changesOnly` + `changesMinDelta` verwerfen
+  unveränderte bzw. minimal geänderte Werte; `blockTime` / `debounceTime` entprellen
+  „geschwätzige" Datenpunkte. Ein nicht geschriebener Wert ist die billigste Optimierung.
+
+### 2. TimescaleDB einrichten (einmalige SQL-Befehle)
+
+Der Adapter speichert `ts` als `BIGINT` in **Epoch-Millisekunden** und legt die Tabellen
+`ts_number`, `ts_string`, `ts_bool`, `ts_counter` an (Standard-Schema `public`). Der
+Primärschlüssel `(id, ts)` enthält die Partitionsspalte `ts` und ist damit
+Hypertable-kompatibel.
+
+**a) Extension + Hypertables** (`chunk_time_interval` in ms; `86400000` = 1 Tag):
+
+```sql
+CREATE EXTENSION IF NOT EXISTS timescaledb;
+
+SELECT create_hypertable('ts_number',  'ts', chunk_time_interval => 86400000, migrate_data => true);
+SELECT create_hypertable('ts_string',  'ts', chunk_time_interval => 86400000, migrate_data => true);
+SELECT create_hypertable('ts_bool',    'ts', chunk_time_interval => 86400000, migrate_data => true);
+SELECT create_hypertable('ts_counter', 'ts', chunk_time_interval => 86400000, migrate_data => true);
+```
+
+> `migrate_data => true` verschiebt vorhandene Zeilen in Chunks. Bei sehr großen Tabellen ist
+> das langsam und sperrt die Tabelle – am besten in einem Wartungsfenster ausführen.
+
+**b) Integer-`now`-Funktion** – Pflicht für automatische Policies, weil `ts` ein Integer
+(kein `timestamptz`) ist:
+
+```sql
+CREATE OR REPLACE FUNCTION now_ms() RETURNS BIGINT
+  LANGUAGE SQL STABLE AS $$ SELECT (EXTRACT(EPOCH FROM now())*1000)::BIGINT $$;
+
+SELECT set_integer_now_func('ts_number',  'now_ms');
+SELECT set_integer_now_func('ts_string',  'now_ms');
+SELECT set_integer_now_func('ts_bool',    'now_ms');
+SELECT set_integer_now_func('ts_counter', 'now_ms');
+```
+
+**c) Compression** – alte Chunks komprimieren (spart Speicher, beschleunigt historische
+Reads). Beispiel `ts_number`, ab 7 Tagen (`604800000` ms):
+
+```sql
+ALTER TABLE ts_number SET (
+  timescaledb.compress,
+  timescaledb.compress_segmentby = 'id',
+  timescaledb.compress_orderby   = 'ts DESC'
+);
+SELECT add_compression_policy('ts_number', compress_after => 604800000::bigint);
+```
+
+Für `ts_string`/`ts_bool`/`ts_counter` analog. `compress_after` deutlich größer als jeden
+Backfill-Zeitraum wählen, da Inserts in komprimierte Chunks teurer sind. Der Adapter schreibt
+nur aktuelle Zeitstempel, daher unkritisch.
+
+**d) Retention per Chunk-Drop statt `DELETE`** (365 Tage = `31536000000` ms):
+
+```sql
+SELECT add_retention_policy('ts_number',  drop_after => 31536000000::bigint);
+SELECT add_retention_policy('ts_string',  drop_after => 31536000000::bigint);
+SELECT add_retention_policy('ts_bool',    drop_after => 31536000000::bigint);
+SELECT add_retention_policy('ts_counter', drop_after => 31536000000::bigint);
+```
+
+Ein Chunk-Drop entfernt eine ganze Partition praktisch sofort – im Gegensatz zum
+adapterseitigen `DELETE`, das Zeile für Zeile löscht und Bloat erzeugt.
+
+> **Wichtig:** Danach die **adapterseitige Retention abschalten** (Einstellung „Speicherzeit"
+> auf „nichts"/0, global und ggf. pro Datenpunkt), sonst laufen beide parallel und der Adapter
+> führt die teuren `DELETE`s trotzdem aus.
+
+Ohne Policies (kein `set_integer_now_func` nötig) geht Retention auch manuell/per Cron:
+
+```sql
+SELECT drop_chunks('ts_number', older_than => (EXTRACT(EPOCH FROM now())*1000 - 31536000000)::bigint);
+```
+
+### 3. Was TimescaleDB hier *nicht* beschleunigt
+
+* **Continuous Aggregates** helfen nur Tools, die direkt auf die Datenbank zugreifen
+  (z. B. Grafana). Die `getHistory`-Abfragen des Adapters laufen gegen die **Rohtabellen** und
+  nutzen Continuous Aggregates nicht automatisch.
+* **Zusätzliche Indizes** sind nicht nötig: Der bestehende PK `(id, ts)` ist für
+  Zeitbereichs-Abfragen pro Datenpunkt bereits optimal.
+
+### Empfohlene Reihenfolge
+
+1. `changesOnly` / `blockTime` / `debounceTime` pro geschwätzigem Datenpunkt – reduziert die
+   Menge an der Quelle.
+2. `maxLength` ~50–100 setzen – bündelt Inserts.
+3. TimescaleDB: Hypertables → `now_ms` → Compression → Retention-Policy, anschließend
+   adapterseitige Retention abschalten.
+
+Schritte 1–2 senken den laufenden CPU-/I/O-Verbrauch direkt; Schritt 3 senkt zusätzlich den
+Speicherbedarf und beschleunigt historische Abfragen externer Tools.
+
 <!--
 	Placeholder for the next version (at the beginning of the line):
 	### **WORK IN PROGRESS**
